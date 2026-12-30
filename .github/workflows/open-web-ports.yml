@@ -1,0 +1,91 @@
+name: Open Web Ports
+
+# Manual, one-off: allow inbound TCP 80/443 on the subnet security list of the
+# instance whose public IP is in the WEB_VM_IP secret. Logs print no identifiers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  open:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configure OCI
+        run: |
+          mkdir -p ~/.oci
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${{ secrets.OCI_USER_OCID }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY_OCID }}
+          region=${{ secrets.OCI_REGION }}
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+          echo "${{ secrets.OCI_PRIVATE_KEY }}" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+          oci iam region list >/dev/null && echo "OCI auth OK"
+
+      - name: Add ingress rules for 80 and 443
+        env:
+          IP: ${{ secrets.WEB_VM_IP }}
+          TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          SUPPRESS_LABEL_WARNING: "True"
+        run: |
+          set -euo pipefail
+          [ -n "$IP" ] || { echo "FAIL: WEB_VM_IP secret is empty"; exit 1; }
+
+          REGIONS=$(oci iam region-subscription list --tenancy-id "$TENANCY" \
+            --query 'data[]."region-name"' 2>/dev/null | jq -r '.[]')
+          FOUND=""
+          for R in $REGIONS; do
+            PRIV=$(oci network public-ip get --public-ip-address "$IP" --region "$R" \
+              --query 'data."assigned-entity-id"' --raw-output 2>/dev/null || true)
+            if [ -n "$PRIV" ] && [ "$PRIV" != "null" ]; then FOUND="$R"; break; fi
+          done
+          [ -n "$FOUND" ] || { echo "FAIL: public IP not found in any subscribed region"; exit 1; }
+          echo "instance located (region index hidden)"
+
+          PINFO=$(oci network private-ip get --private-ip-id "$PRIV" --region "$FOUND")
+          SUBNET=$(echo "$PINFO" | jq -r '.data."subnet-id"')
+          VNIC=$(echo "$PINFO" | jq -r '.data."vnic-id"')
+          NSG_COUNT=$(oci network vnic get --vnic-id "$VNIC" --region "$FOUND" \
+            | jq '.data."nsg-ids" | length')
+          echo "network security groups on VNIC: $NSG_COUNT"
+
+          SLS=$(oci network subnet get --subnet-id "$SUBNET" --region "$FOUND" \
+            | jq -r '.data."security-list-ids"[]')
+          SL=$(echo "$SLS" | head -1)
+          echo "security lists on subnet: $(echo "$SLS" | wc -l)"
+
+          CUR=$(oci network security-list get --security-list-id "$SL" --region "$FOUND" \
+            | jq '.data."ingress-security-rules"')
+          echo "ingress rules before: $(echo "$CUR" | jq 'length')"
+
+          NEW=$(echo "$CUR" | jq '
+            def isopen(p): any(.[]; .protocol=="6" and .source=="0.0.0.0/0"
+              and (."tcp-options"."destination-port-range".min // 0) <= p
+              and (."tcp-options"."destination-port-range".max // 0) >= p);
+            def rule(p): {"protocol":"6","source":"0.0.0.0/0","source-type":"CIDR_BLOCK",
+              "is-stateless":false,"description":"web \(p) (memo)",
+              "tcp-options":{"destination-port-range":{"min":p,"max":p}}};
+            . as $c
+            | ($c + (if ($c|isopen(80)) then [] else [rule(80)] end)
+                  + (if ($c|isopen(443)) then [] else [rule(443)] end))')
+
+          if [ "$(echo "$NEW" | jq 'length')" = "$(echo "$CUR" | jq 'length')" ]; then
+            echo "RESULT: already open (no change)"
+            exit 0
+          fi
+
+          echo "$NEW" > /tmp/ingress.json
+          oci network security-list update --security-list-id "$SL" --region "$FOUND" \
+            --ingress-security-rules file:///tmp/ingress.json --force >/dev/null
+          AFTER=$(oci network security-list get --security-list-id "$SL" --region "$FOUND" \
+            | jq '.data."ingress-security-rules" | length')
+          echo "ingress rules after: $AFTER"
+          echo "RESULT: opened 80/443"
